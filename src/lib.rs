@@ -216,11 +216,12 @@ impl<T: FromZeros, const LINE: usize> CachePaddedSlice<T, LINE> {
     /// let slice = CachePaddedSlice::<u64, 48>::new(3);
     /// ```
     ///
-    /// Elements cannot be more aligned than a line:
+    /// Elements cannot be more aligned than a line (`u16` has alignment
+    /// greater than one on all common platforms):
     ///
     /// ```compile_fail
     /// # use cache_padded_slice::CachePaddedSlice;
-    /// let slice = CachePaddedSlice::<u64, 4>::new(3);
+    /// let slice = CachePaddedSlice::<u16, 1>::new(3);
     /// ```
     #[must_use]
     pub fn new(len: usize) -> Self {
