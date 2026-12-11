@@ -1,0 +1,18 @@
+[package]
+name = "cache-padded-slice"
+version = "0.1.0"
+edition = "2024"
+description = "Cache-line-aligned slices padded to whole cache lines, to avoid false sharing"
+repository = "https://github.com/vigna/cache-padded-slice-rs"
+license = "Apache-2.0 OR MIT"
+readme = "README.md"
+keywords = ["cache", "false-sharing", "padding", "alignment", "slice"]
+categories = ["data-structures", "memory-management", "concurrency"]
+authors = ["Sebastiano Vigna <sebastiano.vigna@unimi.it>"]
+rust-version = "1.85"
+
+[dependencies]
+zerocopy = "0.8.66"
+
+[dev-dependencies]
+zerocopy = { version = "0.8.66", features = ["alloc", "derive"] }

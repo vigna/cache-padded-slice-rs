@@ -1,0 +1,59 @@
+# Cache-Padded Slices
+
+[![crates.io](https://img.shields.io/crates/v/cache-padded-slice.svg)](https://crates.io/crates/cache-padded-slice)
+[![docs.rs](https://docs.rs/cache-padded-slice/badge.svg)](https://docs.rs/cache-padded-slice)
+[![rustc](https://img.shields.io/badge/rustc-1.85+-red.svg)](https://rust-lang.github.io/rfcs/2495-min-rust-version.html)
+[![CI](https://github.com/vigna/cache-padded-slice-rs/actions/workflows/rust.yml/badge.svg)](https://github.com/vigna/cache-padded-slice-rs/actions)
+![license](https://img.shields.io/crates/l/cache-padded-slice)
+[![downloads](https://img.shields.io/crates/d/cache-padded-slice)](https://crates.io/crates/cache-padded-slice)
+
+Cache-line-aligned slices padded to whole cache lines, to avoid false sharing.
+
+The slices provided by this crate are _boxed slices_, that is, owned slices of
+fixed length, like a `Box<[T]>`: they own their memory, and they dereference to
+a slice, but their length cannot change.
+
+## Why
+
+A small block of memory returned by the global allocator usually shares its
+cache lines with other blocks, possibly used by other threads: if a thread
+writes repeatedly one of the blocks while another thread accesses the other,
+the threads slow down each other ([false sharing]), in a way that depends on
+the layout chosen by the allocator, and thus can change from run to run.
+
+Aligning the block to a cache line is not sufficient: an allocator can place
+another block in the part of the last cache line that is not used by the
+block. A [`CachePaddedSlice`] is a boxed slice whose memory is aligned to a
+cache line _and_ padded to a whole number of cache lines, so it shares no
+cache line with other heap blocks.
+
+[`CachePadded`] from [`crossbeam-utils`] provides the same guarantee for a
+single value of fixed size; slices of [`CachePadded`] values, however, pad
+each element to a cache line.
+
+## Usage
+
+A [`CachePaddedSlice`] dereferences to a slice, so it can be used as such:
+
+```rust
+use cache_padded_slice::CachePaddedSlice;
+
+let mut slice = CachePaddedSlice::<u64>::new(5);
+assert_eq!(slice.len(), 5);
+slice[2] = 1;
+assert_eq!(*slice, [0, 0, 1, 0, 0]);
+```
+
+The boxed slice is created filled with zeros, so the only requirement on the
+type of the elements is that the all-zero bit pattern is a valid value, as
+expressed by the trait [`FromZeros`] of the [`zerocopy`] crate. For example,
+primitive integer and floating-point types, atomic types, optional boxes,
+arrays of such types, and structures deriving [`FromZeros`] are valid
+element types.
+
+[false sharing]: https://en.wikipedia.org/wiki/False_sharing
+[`CachePaddedSlice`]: https://docs.rs/cache-padded-slice/latest/cache_padded_slice/struct.CachePaddedSlice.html
+[`CachePadded`]: https://docs.rs/crossbeam-utils/latest/crossbeam_utils/struct.CachePadded.html
+[`crossbeam-utils`]: https://crates.io/crates/crossbeam-utils
+[`FromZeros`]: https://docs.rs/zerocopy/latest/zerocopy/trait.FromZeros.html
+[`zerocopy`]: https://crates.io/crates/zerocopy
