@@ -56,6 +56,15 @@ jobs:
         env:
           MIRIFLAGS: -Zmiri-tree-borrows
 
+  msrv:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - name: Install the minimum supported Rust version
+        run: rustup toolchain install 1.85 --profile minimal
+      - name: Test with the minimum supported Rust version
+        run: cargo +1.85 test
+
   build-i686:
     runs-on: ubuntu-latest
     steps:

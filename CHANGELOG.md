@@ -1,5 +1,29 @@
 # Change Log
 
+## [0.2.1] - 2026-12-11
+
+### New
+
+- `From<&[T; N]>` implementation for `CachePaddedSlice`.
+
+- `CachePaddedSlice::with_fn` and `CachePaddedSlice::with_default`
+  constructors, which do not require `T: FromZeros`.
+
+### Improved
+
+- `Clone`, `From<&[T]>`, and `From<&[T; N]>` no longer require
+  `T: FromZeros`, and `Default` has no requirement on `T`.
+
+- `Clone::clone_from` reuses the memory of the target if the lengths match.
+
+### Fixed
+
+- The `alloc` feature of `zerocopy` is now enabled, so optional boxes can be
+  used as elements, as claimed in the documentation.
+
+- `CachePaddedSlice` is now always `Unpin`, and it is `UnwindSafe` whenever
+  `T` is, as in the case of `Box<[T]>`.
+
 ## [0.2.0] - 2026-12-11
 
 ### New

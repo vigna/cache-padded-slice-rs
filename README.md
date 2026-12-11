@@ -50,17 +50,35 @@ for x in &mut slice {
 assert_eq!(*slice, [1, 1, 2, 1, 1]);
 ```
 
-The boxed slice is created filled with zeros, so the only requirement on the
-type of the elements is that the all-zero bit pattern is a valid value, as
+The constructor `new` creates a boxed slice filled with zeros, so it requires
+that the all-zero bit pattern is a valid value of the type of the elements, as
 expressed by the trait [`FromZeros`] of the [`zerocopy`] crate. For example,
 primitive integer and floating-point types, atomic types, optional boxes,
-arrays of such types, and structures deriving [`FromZeros`] are valid
-element types.
+arrays of such types, and structures deriving [`FromZeros`] satisfy the
+requirement. It is the fastest constructor, in particular for large slices, as
+the allocator can provide memory filled with zeros lazily.
+
+Elements of any other type can be created using the constructors `with_default`,
+which fills the boxed slice with default values, and `with_fn`, which fills it
+with the values returned by a closure:
+
+```rust
+use cache_padded_slice::CachePaddedSlice;
+use std::sync::Mutex;
+
+let buffers = CachePaddedSlice::<Mutex<Vec<u64>>>::with_default(4);
+buffers[1].lock().unwrap().push(1);
+
+let names = CachePaddedSlice::<String>::with_fn(3, |i| format!("thread {i}"));
+assert_eq!(names[2], "thread 2");
+```
 
 The size of a cache line is a const parameter that defaults to
 [`CACHE_LINE_SIZE`], which is the alignment of [`CachePadded`] for the target
 architecture (e.g., 128 bytes on x86-64 and AArch64). You can specify a
-different size, for example to reduce the padding when slices are small:
+different size, for example to reduce the padding when slices are small; if
+the size is smaller than the actual size of a cache line, however, slices
+might share cache lines with other heap blocks:
 
 ```rust
 use cache_padded_slice::CachePaddedSlice;

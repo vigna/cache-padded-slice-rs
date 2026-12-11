@@ -1,6 +1,6 @@
 [package]
 name = "cache-padded-slice"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2024"
 description = "Cache-line-aligned slices padded to whole cache lines, to avoid false sharing"
 repository = "https://github.com/vigna/cache-padded-slice-rs"
@@ -14,7 +14,7 @@ exclude = [".cargo", ".github"]
 
 [dependencies]
 crossbeam-utils = { version = "0.8.23", default-features = false }
-zerocopy = "0.8.66"
+zerocopy = { version = "0.8.66", features = ["alloc"] }
 
 [dev-dependencies]
-zerocopy = { version = "0.8.66", features = ["alloc", "derive"] }
+zerocopy = { version = "0.8.66", features = ["derive"] }

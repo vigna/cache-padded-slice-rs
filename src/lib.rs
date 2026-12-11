@@ -8,13 +8,14 @@
 #![deny(clippy::undocumented_unsafe_blocks)]
 
 use crossbeam_utils::CachePadded;
-use std::alloc::{Layout, alloc_zeroed, dealloc, handle_alloc_error};
+use std::alloc::{Layout, alloc, alloc_zeroed, dealloc, handle_alloc_error};
 use std::borrow::{Borrow, BorrowMut};
 use std::cmp::Ordering;
 use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::marker::PhantomData;
 use std::ops::{Deref, DerefMut};
+use std::panic::UnwindSafe;
 use std::ptr::NonNull;
 use zerocopy::FromZeros;
 
@@ -60,18 +61,54 @@ struct RawSlice<T, const LINE: usize> {
     len: usize,
 }
 
+impl<T, const LINE: usize> RawSlice<T, LINE> {
+    /// Allocates the memory of `len` elements, filled with zeros if `zeroed`
+    /// is true, and uninitialized otherwise.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the size in bytes of the memory exceeds `isize::MAX`. Fails
+    /// to build if `LINE` is not a power of two, or if the alignment of `T` is
+    /// greater than `LINE`.
+    fn new(len: usize, zeroed: bool) -> Self {
+        const {
+            assert!(LINE.is_power_of_two(), "LINE must be a power of two");
+            assert!(
+                align_of::<T>() <= LINE,
+                "The alignment of T must be at most LINE"
+            );
+        };
+        let layout = layout::<T, LINE>(len);
+        let ptr = if layout.size() == 0 {
+            // A dangling pointer aligned to LINE
+            NonNull::new(std::ptr::without_provenance_mut(LINE)).expect("LINE is not zero")
+        } else {
+            // SAFETY: the layout has nonzero size.
+            let ptr = unsafe {
+                if zeroed {
+                    alloc_zeroed(layout)
+                } else {
+                    alloc(layout)
+                }
+            };
+            NonNull::new(ptr.cast()).unwrap_or_else(|| handle_alloc_error(layout))
+        };
+        Self { ptr, len }
+    }
+}
+
 impl<T, const LINE: usize> Drop for RawSlice<T, LINE> {
     fn drop(&mut self) {
         let layout = layout::<T, LINE>(self.len);
         if layout.size() != 0 {
             // SAFETY: the memory was allocated with the global allocator and
-            // the same layout (see CachePaddedSlice::new).
+            // the same layout (see RawSlice::new).
             unsafe { dealloc(self.ptr.as_ptr().cast(), layout) }
         }
     }
 }
 
-/// A boxed slice that shares no cache line with other heap blocks.
+/// A boxed slice aligned and padded to whole cache lines.
 ///
 /// This structure is an owned slice of fixed length, like a `Box<[T]>`: it
 /// owns its elements, and it dereferences to a slice, but its length cannot
@@ -83,17 +120,33 @@ impl<T, const LINE: usize> Drop for RawSlice<T, LINE> {
 /// other, the threads slow down each other ([false sharing]), in a way that
 /// depends on the layout chosen by the allocator.
 ///
-/// The boxed slice is created filled with zeros, so the only requirement on
-/// the type `T` of the elements is that the all-zero bit pattern is a valid
-/// value, as expressed by the bound [`FromZeros`] of the constructors. `LINE`
-/// must be a power of two, and `T` must not be more aligned than `LINE`.
+/// If `LINE` is at least the size of a cache line, as is the case for the
+/// default value, a boxed slice shares no cache line with other heap blocks.
+/// A smaller `LINE` reduces the padding, but it gives no such guarantee.
+///
+/// There are three constructors:
+///
+/// - [`new`] creates a boxed slice filled with zeros, so it requires that the
+///   all-zero bit pattern is a valid value of type `T`, as expressed by the
+///   bound [`FromZeros`]; it is the fastest constructor, in particular for
+///   large slices, as the allocator can provide memory filled with zeros
+///   lazily;
+///
+/// - [`with_default`] creates a boxed slice filled with default values, so it
+///   requires that `T` implements [`Default`];
+///
+/// - [`with_fn`] creates a boxed slice filled with the values returned by a
+///   closure, with no requirement on `T`.
+///
+/// `LINE` must be a power of two, and `T` must not be more aligned than
+/// `LINE`.
 ///
 /// Like for other types with default parameters, such as [`HashMap`], the
 /// default value of `LINE` is used only if the type is (partially) specified:
 /// for example, `CachePaddedSlice::<u64>::new(10)` and
 /// `CachePaddedSlice::<u64, 64>::new(10)` create boxed slices with lines of
 /// [`CACHE_LINE_SIZE`] and 64 bytes, respectively, but
-/// `CachePaddedSlice::from(&[0_u64; 10][..])` does not compile, as `LINE`
+/// `CachePaddedSlice::from(&[0_u64; 10])` does not compile, as `LINE`
 /// cannot be inferred.
 ///
 /// # Examples
@@ -106,7 +159,7 @@ impl<T, const LINE: usize> Drop for RawSlice<T, LINE> {
 /// slice[2] = 1;
 /// assert_eq!(*slice, [0, 0, 1, 0, 0]);
 ///
-/// let copy = CachePaddedSlice::<u32>::from(&[1, 2, 3][..]);
+/// let copy = CachePaddedSlice::<u32>::from(&[1, 2, 3]);
 /// assert_eq!(*copy, [1, 2, 3]);
 ///
 /// // Lines of 64 bytes
@@ -119,7 +172,7 @@ impl<T, const LINE: usize> Drop for RawSlice<T, LINE> {
 ///
 /// ```rust
 /// # use cache_padded_slice::CachePaddedSlice;
-/// let mut slice = CachePaddedSlice::<u32>::from(&[1, 2, 3][..]);
+/// let mut slice = CachePaddedSlice::<u32>::from(&[1, 2, 3]);
 /// for x in &mut slice {
 ///     *x *= 2;
 /// }
@@ -156,6 +209,23 @@ impl<T, const LINE: usize> Drop for RawSlice<T, LINE> {
 /// assert!(counters.iter().all(|c| c.load(Ordering::Relaxed) == 1));
 /// ```
 ///
+/// Elements that cannot be filled with zeros, such as mutexes, can be created
+/// by [`with_default`] or [`with_fn`]:
+///
+/// ```rust
+/// # use cache_padded_slice::CachePaddedSlice;
+/// use std::sync::Mutex;
+///
+/// let buffers = CachePaddedSlice::<Mutex<Vec<usize>>>::with_default(4);
+/// std::thread::scope(|s| {
+///     for (i, buffer) in buffers.iter().enumerate() {
+///         s.spawn(move || buffer.lock().unwrap().push(i));
+///     }
+/// });
+/// let lens = CachePaddedSlice::<usize>::with_fn(4, |i| buffers[i].lock().unwrap().len());
+/// assert_eq!(*lens, [1, 1, 1, 1]);
+/// ```
+///
 /// # Drop Checking
 ///
 /// A `Box<[T]>` promises to the drop checker, using an unstable feature, that
@@ -184,80 +254,39 @@ impl<T, const LINE: usize> Drop for RawSlice<T, LINE> {
 ///
 /// [false sharing]: https://en.wikipedia.org/wiki/False_sharing
 /// [`HashMap`]: std::collections::HashMap
+/// [`new`]: CachePaddedSlice::new
+/// [`with_default`]: CachePaddedSlice::with_default
+/// [`with_fn`]: CachePaddedSlice::with_fn
 pub struct CachePaddedSlice<T, const LINE: usize = CACHE_LINE_SIZE> {
     raw: RawSlice<T, LINE>,
     _marker: PhantomData<T>,
 }
 
-// We implement Clone, Debug, PartialEq, Eq, PartialOrd, Ord, and Hash
-// manually because they act on the elements.
+// We implement Clone, Default, Debug, PartialEq, Eq, PartialOrd, Ord, and
+// Hash manually because they act on the elements.
 
-impl<T: FromZeros, const LINE: usize> CachePaddedSlice<T, LINE> {
-    /// Creates a new boxed slice of given length filled with zeros.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the size in bytes of the slice, rounded up to a multiple of
-    /// `LINE`, exceeds `isize::MAX`. Fails to compile if `LINE` is not a
-    /// power of two, or if the alignment of `T` is greater than `LINE`.
-    ///
-    /// # Examples
-    ///
-    /// ```rust
-    /// # use cache_padded_slice::CachePaddedSlice;
-    /// let slice = CachePaddedSlice::<u64>::new(3);
-    /// assert_eq!(*slice, [0, 0, 0]);
-    /// ```
-    ///
-    /// The size of a line must be a power of two:
-    ///
-    /// ```compile_fail
-    /// # use cache_padded_slice::CachePaddedSlice;
-    /// let slice = CachePaddedSlice::<u64, 48>::new(3);
-    /// ```
-    ///
-    /// Elements cannot be more aligned than a line (`u16` has alignment
-    /// greater than one on all common platforms):
-    ///
-    /// ```compile_fail
-    /// # use cache_padded_slice::CachePaddedSlice;
-    /// let slice = CachePaddedSlice::<u16, 1>::new(3);
-    /// ```
-    #[must_use]
-    pub fn new(len: usize) -> Self {
-        const {
-            assert!(LINE.is_power_of_two(), "LINE must be a power of two");
-            assert!(
-                align_of::<T>() <= LINE,
-                "The alignment of T must be at most LINE"
-            );
-        };
-        let layout = layout::<T, LINE>(len);
-        let ptr = if layout.size() == 0 {
-            // A dangling pointer aligned to LINE
-            NonNull::new(std::ptr::without_provenance_mut(LINE)).expect("LINE is not zero")
+impl<T: Clone, const LINE: usize> Clone for CachePaddedSlice<T, LINE> {
+    fn clone(&self) -> Self {
+        Self::from(&**self)
+    }
+
+    /// Reuses the memory of `self` if `source` has the same length.
+    fn clone_from(&mut self, source: &Self) {
+        if self.len() == source.len() {
+            self.clone_from_slice(source);
         } else {
-            // SAFETY: the layout has nonzero size.
-            let ptr = unsafe { alloc_zeroed(layout) };
-            NonNull::new(ptr.cast()).unwrap_or_else(|| handle_alloc_error(layout))
-        };
-        Self {
-            raw: RawSlice { ptr, len },
-            _marker: PhantomData,
+            *self = source.clone();
         }
     }
 }
 
-impl<T: FromZeros + Clone, const LINE: usize> Clone for CachePaddedSlice<T, LINE> {
-    fn clone(&self) -> Self {
-        Self::from(&**self)
-    }
-}
-
-impl<T: FromZeros, const LINE: usize> Default for CachePaddedSlice<T, LINE> {
+impl<T, const LINE: usize> Default for CachePaddedSlice<T, LINE> {
     /// Creates an empty boxed slice.
     fn default() -> Self {
-        Self::new(0)
+        Self {
+            raw: RawSlice::new(0, false),
+            _marker: PhantomData,
+        }
     }
 }
 
@@ -293,19 +322,154 @@ impl<T: Hash, const LINE: usize> Hash for CachePaddedSlice<T, LINE> {
     }
 }
 
+impl<T: FromZeros, const LINE: usize> CachePaddedSlice<T, LINE> {
+    /// Creates a new boxed slice of given length filled with zeros.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the size in bytes of the slice, rounded up to a multiple of
+    /// `LINE`, exceeds `isize::MAX`. Fails to build if `LINE` is not a power
+    /// of two, or if the alignment of `T` is greater than `LINE`; since the
+    /// check happens during monomorphization, `cargo check` does not report
+    /// the error.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// # use cache_padded_slice::CachePaddedSlice;
+    /// let slice = CachePaddedSlice::<u64>::new(3);
+    /// assert_eq!(*slice, [0, 0, 0]);
+    /// ```
+    ///
+    /// The size of a line must be a power of two:
+    ///
+    /// ```compile_fail
+    /// # use cache_padded_slice::CachePaddedSlice;
+    /// let slice = CachePaddedSlice::<u64, 48>::new(3);
+    /// ```
+    ///
+    /// Elements cannot be more aligned than a line (`u16` has alignment
+    /// greater than one on all common platforms):
+    ///
+    /// ```compile_fail
+    /// # use cache_padded_slice::CachePaddedSlice;
+    /// let slice = CachePaddedSlice::<u16, 1>::new(3);
+    /// ```
+    #[must_use]
+    pub fn new(len: usize) -> Self {
+        Self {
+            raw: RawSlice::new(len, true),
+            _marker: PhantomData,
+        }
+    }
+}
+
+impl<T, const LINE: usize> CachePaddedSlice<T, LINE> {
+    /// Creates a new boxed slice of given length in which the element of
+    /// index `i` is `f(i)`.
+    ///
+    /// The closure is called on the indices in increasing order.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the size in bytes of the slice, rounded up to a multiple of
+    /// `LINE`, exceeds `isize::MAX`, or if `f` panics, in which case the
+    /// elements created so far are dropped. Fails to build under the same
+    /// conditions as [`new`].
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// # use cache_padded_slice::CachePaddedSlice;
+    /// let slice = CachePaddedSlice::<String>::with_fn(3, |i| i.to_string());
+    /// assert_eq!(*slice, ["0", "1", "2"]);
+    /// ```
+    ///
+    /// [`new`]: CachePaddedSlice::new
+    #[must_use]
+    pub fn with_fn(len: usize, mut f: impl FnMut(usize) -> T) -> Self {
+        /// Drops the initialized elements if the closure panics.
+        struct Guard<T> {
+            ptr: *mut T,
+            init: usize,
+        }
+
+        impl<T> Drop for Guard<T> {
+            fn drop(&mut self) {
+                // SAFETY: the first init elements have been initialized, and
+                // they are not accessed again, as the guard is dropped only
+                // when the construction fails.
+                unsafe {
+                    std::ptr::drop_in_place(std::ptr::slice_from_raw_parts_mut(self.ptr, self.init))
+                }
+            }
+        }
+
+        let raw = RawSlice::<T, LINE>::new(len, false);
+        // Declared after raw, so that, if f panics, the elements are dropped
+        // before the memory is deallocated
+        let mut guard = Guard {
+            ptr: raw.ptr.as_ptr(),
+            init: 0,
+        };
+        while guard.init < len {
+            let value = f(guard.init);
+            // SAFETY: the memory is aligned to LINE, and thus to T, and
+            // init < len, so the element is within the memory.
+            unsafe { guard.ptr.add(guard.init).write(value) };
+            guard.init += 1;
+        }
+        std::mem::forget(guard);
+        Self {
+            raw,
+            _marker: PhantomData,
+        }
+    }
+}
+
+impl<T: Default, const LINE: usize> CachePaddedSlice<T, LINE> {
+    /// Creates a new boxed slice of given length filled with default values.
+    ///
+    /// If the default value of `T` is all zeros and `T` implements
+    /// [`FromZeros`], [`new`] is faster, in particular for large slices.
+    ///
+    /// # Panics
+    ///
+    /// Panics under the same conditions as [`with_fn`], and fails to build
+    /// under the same conditions as [`new`].
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// # use cache_padded_slice::CachePaddedSlice;
+    /// let slice = CachePaddedSlice::<Option<String>>::with_default(3);
+    /// assert_eq!(*slice, [None, None, None]);
+    /// ```
+    ///
+    /// [`new`]: CachePaddedSlice::new
+    /// [`with_fn`]: CachePaddedSlice::with_fn
+    #[must_use]
+    pub fn with_default(len: usize) -> Self {
+        Self::with_fn(len, |_| T::default())
+    }
+}
+
 impl<T, const LINE: usize> Deref for CachePaddedSlice<T, LINE> {
     type Target = [T];
 
     #[inline(always)]
     fn deref(&self) -> &[T] {
-        // SAFETY: instances are created only by new, which checks that the
-        // alignment of T is at most LINE, and returns a pointer aligned to
-        // LINE to len * size_of::<T>() bytes (or more) filled with zeros,
-        // which, as T: FromZeros, form len valid values of type T. Afterwards,
-        // the memory is accessed only as values of type T, through the slices
-        // returned by this method and by deref_mut, so it contains valid
-        // values of type T. The memory is owned by self and is not
-        // deallocated while self is borrowed.
+        // SAFETY: the memory is allocated by RawSlice::new, which checks
+        // that the alignment of T is at most LINE, and returns a pointer
+        // aligned to LINE to len * size_of::<T>() bytes (or more). Instances
+        // are created only by new, which asks for memory filled with zeros,
+        // which, as T: FromZeros, form len valid values of type T; by
+        // with_fn, which writes len valid values of type T before returning;
+        // and by default, which has len equal to zero. Afterwards, the memory
+        // is accessed only as values of type T, through the slices returned
+        // by this method and by deref_mut, so it contains valid values of
+        // type T. The memory is owned by self and is not deallocated while
+        // self is borrowed.
         unsafe { std::slice::from_raw_parts(self.raw.ptr.as_ptr(), self.raw.len) }
     }
 }
@@ -386,12 +550,27 @@ unsafe impl<T: Send, const LINE: usize> Send for CachePaddedSlice<T, LINE> {}
 // among threads if T can, as in the case of Box<[T]>.
 unsafe impl<T: Sync, const LINE: usize> Sync for CachePaddedSlice<T, LINE> {}
 
-impl<T: FromZeros + Clone, const LINE: usize> From<&[T]> for CachePaddedSlice<T, LINE> {
+// The elements are not pinned, even if they are !Unpin, as in the case of
+// Box<[T]> (without this implementation, PhantomData<T> would make the slice
+// Unpin only if T is).
+impl<T, const LINE: usize> Unpin for CachePaddedSlice<T, LINE> {}
+
+// The slice is unwind safe if T is, as in the case of Box<[T]> (without this
+// implementation, NonNull<T> would make the slice unwind safe only if T is
+// RefUnwindSafe).
+impl<T: UnwindSafe, const LINE: usize> UnwindSafe for CachePaddedSlice<T, LINE> {}
+
+impl<T: Clone, const LINE: usize> From<&[T]> for CachePaddedSlice<T, LINE> {
     /// Creates a new boxed slice with the same content as the given slice.
     fn from(slice: &[T]) -> Self {
-        let mut result = Self::new(slice.len());
-        result.clone_from_slice(slice);
-        result
+        Self::with_fn(slice.len(), |i| slice[i].clone())
+    }
+}
+
+impl<T: Clone, const LINE: usize, const N: usize> From<&[T; N]> for CachePaddedSlice<T, LINE> {
+    /// Creates a new boxed slice with the same content as the given array.
+    fn from(array: &[T; N]) -> Self {
+        Self::from(array.as_slice())
     }
 }
 
@@ -402,7 +581,6 @@ mod tests {
 
     #[test]
     fn test_cache_line_size() {
-        assert_eq!(CACHE_LINE_SIZE, align_of::<CachePadded<u8>>());
         assert!(CACHE_LINE_SIZE.is_power_of_two());
         #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
         assert_eq!(CACHE_LINE_SIZE, 128);
@@ -411,7 +589,7 @@ mod tests {
     /// Checks that slices are filled with zeros, that their memory is aligned
     /// to a line, and that their layout is padded to a multiple of a line.
     fn check_padding<T: FromZeros + PartialEq + fmt::Debug, const LINE: usize>(len: usize) {
-        // Many slices, so that no allocator pads all of them by chance
+        // Many slices, so that no allocator aligns all of them by chance
         let num_slices = if cfg!(miri) { 2 } else { 64 };
         let slices: Vec<_> = (0..num_slices)
             .map(|_| CachePaddedSlice::<T, LINE>::new(len))
@@ -597,10 +775,126 @@ mod tests {
     }
 
     #[test]
-    fn test_send_sync() {
+    fn test_auto_traits() {
+        use std::cell::Cell;
+        use std::marker::PhantomPinned;
+        use std::panic::RefUnwindSafe;
         fn is_send_sync<S: Send + Sync>() {}
+        fn is_unpin<S: Unpin>() {}
+        fn is_unwind_safe<S: UnwindSafe>() {}
+        fn is_ref_unwind_safe<S: RefUnwindSafe>() {}
         is_send_sync::<CachePaddedSlice<u64>>();
         is_send_sync::<CachePaddedSlice<AtomicU64, 64>>();
+        // As for Box<[T]>, the following hold for every T, or under the
+        // same conditions on T
+        is_unpin::<CachePaddedSlice<PhantomPinned>>();
+        is_unwind_safe::<CachePaddedSlice<Cell<u64>>>();
+        is_ref_unwind_safe::<CachePaddedSlice<AtomicU64>>();
+    }
+
+    #[test]
+    fn test_clone_from() {
+        let source = CachePaddedSlice::<Option<Box<u64>>>::from(&[Some(Box::new(1)), None]);
+        // Same length: the memory is reused
+        let mut same = CachePaddedSlice::<Option<Box<u64>>>::new(2);
+        let ptr = same.as_ptr();
+        same.clone_from(&source);
+        assert_eq!(same, source);
+        assert_eq!(same.as_ptr(), ptr);
+        // Different length
+        let mut different = CachePaddedSlice::<Option<Box<u64>>>::new(5);
+        different.clone_from(&source);
+        assert_eq!(different, source);
+        assert_eq!(different.as_ptr() as usize % CACHE_LINE_SIZE, 0);
+    }
+
+    #[test]
+    fn test_from_array() {
+        let slice = CachePaddedSlice::<u32>::from(&[1, 2, 3]);
+        assert_eq!(*slice, [1, 2, 3]);
+        let empty = CachePaddedSlice::<u32, 64>::from(&[]);
+        assert!(empty.is_empty());
+    }
+
+    #[test]
+    fn test_with_fn() {
+        for len in [0, 1, 16, 17, 100] {
+            let slice = CachePaddedSlice::<u64, 64>::with_fn(len, |i| i as u64 * 3);
+            assert_eq!(slice.len(), len);
+            assert_eq!(slice.as_ptr() as usize % 64, 0);
+            assert!(slice.iter().enumerate().all(|(i, &x)| x == i as u64 * 3));
+        }
+        // The closure is called on the indices in increasing order
+        let mut next = 0;
+        let slice = CachePaddedSlice::<usize>::with_fn(10, |i| {
+            assert_eq!(i, next);
+            next += 1;
+            i
+        });
+        assert_eq!(slice.len(), 10);
+        // Zero-sized elements
+        let slice = CachePaddedSlice::<()>::with_fn(1000, |_| ());
+        assert_eq!(slice.len(), 1000);
+        assert_eq!(slice.as_ptr() as usize % CACHE_LINE_SIZE, 0);
+    }
+
+    #[test]
+    fn test_with_default() {
+        /// A type whose default value is not all zeros.
+        #[derive(Debug, PartialEq)]
+        struct NonZero(u64);
+
+        impl Default for NonZero {
+            fn default() -> Self {
+                Self(42)
+            }
+        }
+
+        let slice = CachePaddedSlice::<NonZero>::with_default(17);
+        assert_eq!(slice.len(), 17);
+        assert!(slice.iter().all(|x| *x == NonZero(42)));
+        let slice = CachePaddedSlice::<String>::with_default(5);
+        assert!(slice.iter().all(String::is_empty));
+    }
+
+    #[test]
+    fn test_with_fn_panic() {
+        let rc = std::rc::Rc::new(());
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            CachePaddedSlice::<std::rc::Rc<()>>::with_fn(10, |i| {
+                assert!(i < 5, "Panicking at index 5");
+                rc.clone()
+            })
+        }));
+        assert!(result.is_err());
+        // The elements created before the panic have been dropped, and Miri
+        // checks that the memory of the slice is deallocated
+        assert_eq!(std::rc::Rc::strong_count(&rc), 1);
+    }
+
+    #[test]
+    fn test_non_zeroable() {
+        // String does not implement FromZeros
+        let default = CachePaddedSlice::<String>::default();
+        assert!(default.is_empty());
+        let slice = CachePaddedSlice::<String>::from(&["a".to_string(), "b".to_string()]);
+        assert_eq!(*slice, ["a", "b"]);
+        let mut clone = slice.clone();
+        assert_eq!(clone, slice);
+        clone[0].push('c');
+        assert_eq!(*clone, ["ac", "b"]);
+        clone.clone_from(&slice);
+        assert_eq!(clone, slice);
+
+        let buffers = CachePaddedSlice::<std::sync::Mutex<Vec<usize>>>::with_default(8);
+        std::thread::scope(|s| {
+            for (i, buffer) in buffers.iter().enumerate() {
+                s.spawn(move || buffer.lock().unwrap().push(i));
+            }
+        });
+        for (i, buffer) in buffers.iter().enumerate() {
+            assert_eq!(*buffer.lock().unwrap(), [i]);
+        }
     }
 
     #[test]
