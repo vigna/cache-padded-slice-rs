@@ -6,6 +6,7 @@
 [![CI](https://github.com/vigna/cache-padded-slice-rs/actions/workflows/rust.yml/badge.svg)](https://github.com/vigna/cache-padded-slice-rs/actions)
 ![license](https://img.shields.io/crates/l/cache-padded-slice)
 [![downloads](https://img.shields.io/crates/d/cache-padded-slice)](https://crates.io/crates/cache-padded-slice)
+[![coveralls](https://coveralls.io/repos/github/vigna/cache-padded-slice-rs/badge.svg?branch=main)](https://coveralls.io/github/vigna/cache-padded-slice-rs?branch=main)
 
 Cache-line-aligned slices padded to whole cache lines, to avoid false sharing.
 
@@ -42,6 +43,11 @@ let mut slice = CachePaddedSlice::<u64>::new(5);
 assert_eq!(slice.len(), 5);
 slice[2] = 1;
 assert_eq!(*slice, [0, 0, 1, 0, 0]);
+
+for x in &mut slice {
+    *x += 1;
+}
+assert_eq!(*slice, [1, 1, 2, 1, 1]);
 ```
 
 The boxed slice is created filled with zeros, so the only requirement on the
@@ -51,9 +57,22 @@ primitive integer and floating-point types, atomic types, optional boxes,
 arrays of such types, and structures deriving [`FromZeros`] are valid
 element types.
 
+The size of a cache line is a const parameter that defaults to
+[`CACHE_LINE_SIZE`], which is the alignment of [`CachePadded`] for the target
+architecture (e.g., 128 bytes on x86-64 and AArch64). You can specify a
+different size, for example to reduce the padding when slices are small:
+
+```rust
+use cache_padded_slice::CachePaddedSlice;
+
+let slice = CachePaddedSlice::<u64, 64>::new(5);
+assert_eq!(slice.as_ptr() as usize % 64, 0);
+```
+
 [false sharing]: https://en.wikipedia.org/wiki/False_sharing
 [`CachePaddedSlice`]: https://docs.rs/cache-padded-slice/latest/cache_padded_slice/struct.CachePaddedSlice.html
 [`CachePadded`]: https://docs.rs/crossbeam-utils/latest/crossbeam_utils/struct.CachePadded.html
 [`crossbeam-utils`]: https://crates.io/crates/crossbeam-utils
 [`FromZeros`]: https://docs.rs/zerocopy/latest/zerocopy/trait.FromZeros.html
 [`zerocopy`]: https://crates.io/crates/zerocopy
+[`CACHE_LINE_SIZE`]: https://docs.rs/cache-padded-slice/latest/cache_padded_slice/constant.CACHE_LINE_SIZE.html

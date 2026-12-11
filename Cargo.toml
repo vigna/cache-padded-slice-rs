@@ -1,6 +1,6 @@
 [package]
 name = "cache-padded-slice"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 description = "Cache-line-aligned slices padded to whole cache lines, to avoid false sharing"
 repository = "https://github.com/vigna/cache-padded-slice-rs"
@@ -10,8 +10,10 @@ keywords = ["cache", "false-sharing", "padding", "alignment", "slice"]
 categories = ["data-structures", "memory-management", "concurrency"]
 authors = ["Sebastiano Vigna <sebastiano.vigna@unimi.it>"]
 rust-version = "1.85"
+exclude = [".cargo", ".github"]
 
 [dependencies]
+crossbeam-utils = { version = "0.8.23", default-features = false }
 zerocopy = "0.8.66"
 
 [dev-dependencies]
